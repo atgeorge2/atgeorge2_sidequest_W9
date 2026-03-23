@@ -64,6 +64,9 @@ export class Game {
     // internal guard so we submit highscores ONCE per win
     this._submittedWin = false;
 
+    // win screen state machine: "default" | "enter-initials" | "show-highscores"
+    this.winScreenState = "default";
+
     this._unsubs = [];
   }
 
@@ -74,11 +77,9 @@ export class Game {
     });
     this.level.build();
 
-    // init leaderboard snapshot
-    this.topScores = this.highScores.getTop?.(5) ?? [];
-
-    // optional per-level best (keep if your manager supports per-level keys; safe if null)
+    // init leaderboard snapshot (per-level)
     const levelId = this._levelId();
+    this.topScores = this.highScores.getTop?.(levelId) ?? [];
     this.bestMs = this.highScores.getBestTime?.(levelId) ?? null;
 
     this._wireEventListeners();
@@ -120,31 +121,16 @@ export class Game {
         const t = Number(this.level?.elapsedMs ?? 0);
         this.lastWinMs = t;
 
-        // Try to insert into global top-5 leaderboard
-        if (typeof this.highScores.tryInsert === "function") {
-          const res = this.highScores.tryInsert(t);
-          this.topScores = res.top ?? this.topScores;
-          this.lastRank = Number.isFinite(res.rank) ? res.rank : null;
-
-          // If we made the board, enter name-entry mode
-          if (this.lastRank !== null) {
-            this.awaitingName = true;
-            this.nameEntry = "AAA";
-            this._nameCursor = 0;
-            this._blink = 0;
-          } else {
-            this.awaitingName = false;
-          }
-        } else if (typeof this.highScores.submitTime === "function") {
-          // Back-compat with your earlier per-level best API
-          const levelId = this._levelId();
-          const res = this.highScores.submitTime(levelId, t);
-          this.bestMs = res.bestMs;
-          this.lastWinWasNewBest = res.isNewBest;
-
-          // also refresh board if available
-          this.topScores = this.highScores.getTop?.(5) ?? this.topScores;
-        }
+        // Insert into per-level leaderboard
+        const levelId = this._levelId();
+        const res = this.highScores.submit?.(levelId, "___", t) ?? {
+          rank: null,
+          top: [],
+        };
+        this.topScores = res.top ?? this.topScores;
+        this.lastRank = Number.isFinite(res.rank) ? res.rank : null;
+        this.winScreenState = "default";
+        this.awaitingName = false;
       }),
     );
 
@@ -226,9 +212,18 @@ export class Game {
       this.debug.toggle();
     }
 
-    // Always advance WORLD (keeps physics + animation normal).
-    // Level should stop its internal timer when won/dead.
-    this.level.update({ input: inputSnap });
+    // Skip world simulation in terminal states (won/lost) to avoid lag
+    if (!(this.won || this.lost)) {
+      this.level.update({ input: inputSnap });
+    } else {
+      for (const s of allSprites) {
+        if (s.ani) s.ani.playing = false;
+        if (s.vel) {
+          s.vel.x = 0;
+          s.vel.y = 0;
+        }
+      }
+    }
 
     // Mirror timer + win state for VIEW convenience
     // - If won/lost, keep elapsedMs frozen at the last value we latched.
@@ -247,36 +242,54 @@ export class Game {
     this.won = levelWon || this.won === true;
 
     // -----------------------
-    // Name-entry controls (only after a qualifying win)
+    // Win screen state transitions (E / V / Enter)
     // -----------------------
-    if (this.awaitingName) {
-      this._blink = (this._blink + 1) % 60;
+    const wasAwaitingName = this.awaitingName;
 
-      // While entering name, we still allow restart (R) but we DON'T want
-      // gameplay input (jump/attack) to do anything special.
-      // Use:
-      // - Left/Right to move cursor
-      // - Up/Down to change letter
-      // - Attack (Space) to confirm (or Jump)
-      if (inputSnap?.left) this._nameCursor = Math.max(0, this._nameCursor - 1);
-      if (inputSnap?.right)
-        this._nameCursor = Math.min(2, this._nameCursor + 1);
-
-      if (inputSnap?.jumpPressed) this._cycleNameChar(-1);
-      if (inputSnap?.attackPressed) this._cycleNameChar(+1);
-
-      // Confirm with Enter if you add it later; for now use RestartPressed? No—R is restart.
-      // We'll confirm when the player presses SPACE while holding SHIFT is messy.
-      // Instead: confirm when BOTH jumpPressed and attackPressed happen same frame is unlikely.
-      // So: confirm on "debugTogglePressed" (T) as a stand-in, or add enter in InputManager.
-      // We'll use T here to confirm (it’s unused during win screen).
-      if (inputSnap?.debugTogglePressed) {
-        this._commitNameEntry();
+    if (this.won && !this.awaitingName) {
+      if (this.winScreenState === "default") {
+        if (inputSnap?.ePressed && this.lastRank !== null) {
+          this.winScreenState = "enter-initials";
+          this.awaitingName = true;
+          this.nameEntry = "___";
+          this._nameCursor = 0;
+          this._blink = 0;
+        } else if (inputSnap?.vPressed && this.lastRank === null) {
+          this.winScreenState = "show-highscores";
+        }
       }
     }
 
-    // Restart only allowed from terminal states (win/lose)
-    if (inputSnap?.restartPressed && (this.won || dead)) {
+    // -----------------------
+    // Name-entry controls (keyboard typing)
+    // -----------------------
+    if (wasAwaitingName) {
+      this._blink = (this._blink + 1) % 60;
+
+      if (inputSnap?.typedChar) {
+        this.nameEntry =
+          this.nameEntry.substring(0, this._nameCursor) +
+          inputSnap.typedChar +
+          this.nameEntry.substring(this._nameCursor + 1);
+        this._nameCursor = (this._nameCursor + 1) % 3;
+      }
+
+      if (inputSnap?.backspacePressed) {
+        this._nameCursor = (this._nameCursor - 1 + 3) % 3;
+        this.nameEntry =
+          this.nameEntry.substring(0, this._nameCursor) +
+          "_" +
+          this.nameEntry.substring(this._nameCursor + 1);
+      }
+
+      if (inputSnap?.enterPressed) {
+        this._commitNameEntry();
+        this.winScreenState = "show-highscores";
+      }
+    }
+
+    // Restart only allowed from terminal states, not during name entry
+    if (inputSnap?.restartPressed && (this.won || dead) && !this.awaitingName) {
       this.restart();
     }
   }
@@ -299,9 +312,11 @@ export class Game {
       this.awaitingName = false;
       return;
     }
+    // Set the initials for the player's score in the high score table
+    const levelId = this._levelId();
     if (typeof this.highScores.setNameAt === "function") {
-      this.highScores.setNameAt(this.lastRank, this.nameEntry);
-      this.topScores = this.highScores.getTop?.(5) ?? this.topScores;
+      this.highScores.setNameAt(levelId, this.lastRank, this.nameEntry);
+      this.topScores = this.highScores.getTop?.(levelId) ?? this.topScores;
     }
     this.awaitingName = false;
   }
@@ -329,10 +344,17 @@ export class Game {
     this.nameEntry = "AAA";
     this._nameCursor = 0;
     this._blink = 0;
+    this.winScreenState = "default";
 
     this.level.restart();
 
+    // Re-enable animations that were frozen during terminal state
+    for (const s of allSprites) {
+      if (s.ani) s.ani.playing = true;
+    }
+
     // refresh leaderboard snapshot
-    this.topScores = this.highScores.getTop?.(5) ?? this.topScores;
+    const levelId = this._levelId();
+    this.topScores = this.highScores.getTop?.(levelId) ?? this.topScores;
   }
 }

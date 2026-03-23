@@ -290,12 +290,21 @@ export class BoarController {
 
     // probe-based turning rules
     const noGroundAhead = !this._frontHasGround(e);
-    const frontHitsLeaf = this.leaf ? e.frontProbe.overlapping(this.leaf) : false;
-    const frontHitsFire = this.fire ? e.frontProbe.overlapping(this.fire) : false;
+    const frontHitsLeaf = this.leaf
+      ? e.frontProbe.overlapping(this.leaf)
+      : false;
+    const frontHitsFire = this.fire
+      ? e.frontProbe.overlapping(this.fire)
+      : false;
     const frontHitsWall = this._frontHitsWall(e);
     const headSeesFire = this.fire ? e.footProbe.overlapping(this.fire) : false;
 
-    const dangerNow = noGroundAhead || frontHitsLeaf || frontHitsFire || frontHitsWall || headSeesFire;
+    const dangerNow =
+      noGroundAhead ||
+      frontHitsLeaf ||
+      frontHitsFire ||
+      frontHitsWall ||
+      headSeesFire;
 
     if (e.turnTimer === 0 && this._shouldTurnNow(e, dangerNow)) {
       this._turn(e, -e.dir);
@@ -415,5 +424,17 @@ export class BoarController {
     e.vel.x = 0;
     e.turnTimer = 0;
     e.wasDanger = false;
+  }
+}
+
+/**
+ * Global helper: toggle probe visibility for all boars.
+ * Called by DebugMenu when user toggles "Show Boar Probes" option.
+ */
+export function updateAllBoarProbeVisibility(visible) {
+  for (const sprite of allSprites) {
+    if (sprite.footProbe) sprite.footProbe.visible = visible;
+    if (sprite.frontProbe) sprite.frontProbe.visible = visible;
+    if (sprite.groundProbe) sprite.groundProbe.visible = visible;
   }
 }

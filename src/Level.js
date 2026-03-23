@@ -323,7 +323,10 @@ export class Level {
       winScore: this.WIN_SCORE,
     });
 
-    if (this.score >= this.WIN_SCORE) {
+    // Allow debug override for winScore
+    let winScore = this.WIN_SCORE;
+    if (window.debugState && window.debugState.winScoreOne) winScore = 1;
+    if (this.score >= winScore) {
       this.won = true;
 
       // freeze player immediately (monolith behavior)
@@ -332,7 +335,7 @@ export class Level {
 
       this.events?.emit("level:won", {
         score: this.score,
-        winScore: this.WIN_SCORE,
+        winScore: winScore,
         elapsedMs: this.elapsedMs,
       });
     }

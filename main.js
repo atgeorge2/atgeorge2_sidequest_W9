@@ -49,6 +49,17 @@ import { DebugOverlay } from "./src/DebugOverlay.js";
 
 import { WinScreen } from "./src/ui/WinScreen.js";
 import { LoseScreen } from "./src/ui/LoseScreen.js";
+import { DebugMenu } from "./src/ui/DebugMenu.js";
+
+/* -----------------------------------------------------------
+   HIGH SCORE SYSTEM
+   -----------------------------------------------------------
+   System responsible for persisting leaderboard data locally
+   using localStorage. It is initialized here and injected into
+   Game so WORLD logic can submit scores when a level completes.
+----------------------------------------------------------- */
+
+import { HighScoreManager } from "./src/HighScoreManager.js";
 
 // ------------------------------------------------------------
 // Helpers
@@ -98,6 +109,22 @@ let inputManager; // SYSTEM: keyboard snapshot
 let soundManager; // SYSTEM: audio registry
 let debugOverlay; // VIEW/SYSTEM: debug UI
 
+// Global debug state (shared by DebugMenu and WORLD logic)
+window.debugState = {
+  boarProbes: false,
+  collisionBoxes: false,
+  playerInvincible: false,
+  winScoreOne: false,
+};
+let debugMenu;
+
+/* -----------------------------------------------------------
+   HIGH SCORE SYSTEM STATE
+----------------------------------------------------------- */
+
+let highScoreManager;
+let seedHighScores;
+
 let winScreen;
 let loseScreen;
 let parallaxLayers = []; // Preloaded parallax layer defs [{ img, factor }, ...]
@@ -123,6 +150,16 @@ async function boot() {
   // --- Data ---
   tuningDoc = await loadJSONAsync(TUNING_URL);
 
+  /* -----------------------------------------------------------
+     Load High Score Seed Data
+
+     This JSON file provides default leaderboard entries for
+     first-time players. The HighScoreManager will copy this
+     data into localStorage ONLY if storage is empty.
+  ----------------------------------------------------------- */
+
+  seedHighScores = await loadJSONAsync("./data/highscores.json");
+
   const loader = new LevelLoader(tuningDoc);
   levelPkg = await loader.load(LEVELS_URL, START_LEVEL_ID);
 
@@ -132,6 +169,24 @@ async function boot() {
   // --- Audio registry ---
   // (AudioContext may still be locked until the user clicks/presses a key.)
   soundManager = new SoundManager();
+  // Register the sounds that were pre-loaded in preload()
+  if (window._preloadedSounds) {
+    soundManager.registerSounds(window._preloadedSounds);
+  }
+
+  /* -----------------------------------------------------------
+     HIGH SCORE SYSTEM INITIALIZATION
+
+     Creates the persistence system for leaderboards.
+     The seed JSON is only applied the first time the game
+     runs in a browser.
+  ----------------------------------------------------------- */
+
+  highScoreManager = new HighScoreManager("gbda302_highscores_v2", {
+    maxEntries: 5,
+    seed: seedHighScores,
+    defaultLevelId: levelPkg?.level?.id ?? "ex5_level1",
+  });
 
   // --- Parallax layer defs (VIEW) ---
   const defs = levelPkg.level?.view?.parallax ?? [];
@@ -185,6 +240,7 @@ function initRuntime() {
   // Systems
   inputManager = new InputManager();
   debugOverlay = new DebugOverlay();
+  debugMenu = new DebugMenu(window.debugState);
 
   // WORLD
   game = new Game(levelPkg, assets, {
@@ -192,11 +248,23 @@ function initRuntime() {
     inputManager,
     soundManager,
     debugOverlay,
+
+    /* -------------------------------------------------------
+       Inject High Score System into Game
+
+       Game can now:
+       - submit scores
+       - check leaderboards
+       - trigger name entry screens
+    ------------------------------------------------------- */
+
+    highScores: highScoreManager,
   });
+
   game.build();
 
-  // Start background music on loop
-  soundManager.play("music");
+  // Start background music (looping)
+  soundManager?.loop("music");
 
   // UI overlays
   winScreen = new WinScreen(levelPkg, assets);
@@ -221,6 +289,23 @@ function initRuntime() {
 // ------------------------------------------------------------
 // p5 lifecycle (module-safe)
 // ------------------------------------------------------------
+
+function preload() {
+  // Load all sounds during p5's preload phase
+  // This must happen BEFORE setup() so loadSound() works correctly
+  const sounds = {
+    music: loadSound("./assets/sfx/cave themeb4.ogg"),
+    reward: loadSound("./assets/sfx/Coin01.mp3"),
+    jump: loadSound("./assets/sfx/SFX_Jump_17.wav"),
+    hurt: loadSound("./assets/sfx/Ouch__004.wav"),
+    attack: loadSound("./assets/sfx/Punch1__001.wav"),
+    death_sound: loadSound("./assets/sfx/Explosion1__003.wav"),
+    hit: loadSound("./assets/sfx/hitEnemy.wav"),
+  };
+
+  // Store for use after soundManager is created
+  window._preloadedSounds = sounds;
+}
 
 function setup() {
   // Create a tiny placeholder canvas immediately so p5 is happy,
@@ -248,6 +333,9 @@ function draw() {
   const bg = levelPkg.level?.view?.background ?? [69, 61, 79];
   background(bg[0], bg[1], bg[2]);
 
+  // Collision box debug toggle
+  allSprites.debug = !!(window.debugState && window.debugState.collisionBoxes);
+
   // Parallax uses camera.x from previous frame (fine with manual stepping)
   parallax?.draw({
     cameraX: camera.x || 0,
@@ -255,8 +343,19 @@ function draw() {
     viewH,
   });
 
-  // WORLD update (includes physics step)
-  game.update();
+  // Pause game update if debug menu is open
+  if (!window.gamePaused) {
+    game.update();
+  } else {
+    // Freeze all sprite animations and physics
+    for (const s of allSprites) {
+      if (s.ani) s.ani.playing = false;
+      if (s.vel) {
+        s.vel.x = 0;
+        s.vel.y = 0;
+      }
+    }
+  }
 
   // VIEW: camera follow + clamp (after update so player position is current)
   cameraController?.update({
@@ -267,34 +366,44 @@ function draw() {
   });
   cameraController?.applyToP5Camera();
 
-  // WORLD draw + HUD composite
-  game.draw({
-    drawHudFn: () => {
-      // camera.off()/on() MUST be paired even if something throws.
-      camera.off();
-      try {
-        drawingContext.imageSmoothingEnabled = false;
-        imageMode(CORNER);
-        image(hudGfx, 0, 0);
-      } finally {
-        camera.on();
-        noTint(); // prevent tint leaking into world next frame
-      }
-    },
-  });
-
-  // -----------------------------
-  // VIEW flow gates
-  // -----------------------------
+  // Check terminal state for HUD/overlay decisions
   const won = game?.won === true || game?.level?.won === true;
   const dead = game?.lost === true || game?.level?.player?.dead === true;
-
-  // Prefer Game mirror
   const elapsedMs = Number(game?.elapsedMs ?? game?.level?.elapsedMs ?? 0);
 
-  // These overlay draw calls already guard camera.off/on internally,
-  // but we keep them outside of any camera.off scope here.
-  if (won) winScreen?.draw({ elapsedMs, game });
+  // WORLD draw + HUD composite (hide HUD on win/lose screens)
+  game.draw({
+    drawHudFn:
+      won || dead
+        ? null
+        : () => {
+            camera.off();
+            try {
+              drawingContext.imageSmoothingEnabled = false;
+              imageMode(CORNER);
+              image(hudGfx, 0, 0);
+            } finally {
+              camera.on();
+              noTint();
+            }
+          },
+  });
+
+  // Draw debug menu overlay if enabled
+  debugMenu?.draw();
+
+  if (won) {
+    winScreen?.draw({
+      elapsedMs,
+      topScores: game.topScores,
+      awaitingName: game.awaitingName,
+      nameEntry: game.nameEntry,
+      nameCursor: game._nameCursor,
+      blink: game._blink,
+      lastRank: game.lastRank,
+      winScreenState: game.winScreenState,
+    });
+  }
   if (dead) loseScreen?.draw({ elapsedMs, game });
 }
 
@@ -308,6 +417,21 @@ function mousePressed() {
 
 function keyPressed(evt) {
   unlockAudioOnce();
+  // Debug menu: toggle with backtick (`) key
+  if (evt && (evt.key === "`" || evt.key === "Dead")) {
+    if (debugMenu) {
+      debugMenu.toggle();
+    }
+    return false;
+  }
+  // If debug menu is open, only handle debug menu navigation/toggles
+  if (window.gamePaused) {
+    if (debugMenu?.enabled && debugMenu.handleInput(evt)) {
+      return false;
+    }
+    // Block all other input
+    return false;
+  }
   return preventKeysThatScroll(evt);
 }
 
@@ -327,6 +451,7 @@ window.addEventListener(
 // IMPORTANT: expose p5 entrypoints in module scope
 // ------------------------------------------------------------
 
+window.preload = preload;
 window.setup = setup;
 window.draw = draw;
 window.mousePressed = mousePressed;
